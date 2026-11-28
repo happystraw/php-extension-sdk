@@ -1,0 +1,57 @@
+name: Follow PHP releases
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+    - cron: '41 3 1 * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: PHP version to retry. Leave blank to check all eligible releases.
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  renew-schedule:
+    if: github.event.schedule == '41 3 1 * *'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Renew scheduled workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/releases.yml/enable"
+
+  discover:
+    if: github.event.schedule != '41 3 1 * *'
+    runs-on: ubuntu-24.04
+    outputs:
+      versions: ${{ steps.discover.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          versions=$(scripts/discover.sh "$REQUESTED_VERSION")
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+          if [[ -n "$REQUESTED_VERSION" && "$versions" == '[]' ]]; then
+            echo "::notice::Version is already packaged or outside the release window."
+          fi
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.versions != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.discover.outputs.versions) }}
+    uses: ./.github/workflows/build-release.yml
+    permissions:
+      contents: write
+    with:
+      version: ${{ matrix.version }}

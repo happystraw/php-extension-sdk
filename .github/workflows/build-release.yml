@@ -1,0 +1,132 @@
+name: Build PHP development packages
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+concurrency:
+  group: php-sdk-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform.target }} ${{ matrix.thread_safety }}
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        thread_safety: [nts, zts]
+        platform:
+          - { target: linux-x86_64-glibc, runner: ubuntu-24.04, image: 'debian:bookworm-slim' }
+          - { target: linux-aarch64-glibc, runner: ubuntu-24.04-arm, image: 'debian:bookworm-slim' }
+          - { target: linux-x86_64-musl, runner: ubuntu-24.04, image: 'alpine:3.23' }
+          - { target: linux-aarch64-musl, runner: ubuntu-24.04-arm, image: 'alpine:3.23' }
+          - { target: macos-x86_64, runner: macos-15-intel }
+          - { target: macos-aarch64, runner: macos-15 }
+    env:
+      PHP_VERSION: ${{ inputs.version }}
+      SDK_TARGET: ${{ matrix.platform.target }}
+      THREAD_SAFETY: ${{ matrix.thread_safety }}
+      BUILD_IMAGE: ${{ matrix.platform.image }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download and verify PHP source
+        shell: bash
+        run: |
+          [[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive="php-$PHP_VERSION.tar.xz"
+          metadata=$(curl -fsSL --retry 3 "https://www.php.net/releases/index.php?json&version=$PHP_VERSION")
+          checksum=$(jq -er --arg version "$PHP_VERSION" --arg archive "$archive" '
+            select(.version == $version) | .source[]
+            | select(.filename == $archive) | .sha256
+            | select(test("^[a-f0-9]{64}$"))
+          ' <<< "$metadata")
+          curl -fsSL --retry 3 "https://www.php.net/distributions/$archive" -o "$archive"
+          printf '%s  %s\n' "$checksum" "$archive" | shasum -a 256 -c -
+      - name: Package Linux headers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker pull "$BUILD_IMAGE"
+          build_image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$BUILD_IMAGE")
+          docker run --rm -v "$PWD:/workspace" -w /workspace \
+            -e CC=gcc -e "PHP_BUILD_ENVIRONMENT=$build_image" \
+            "$build_image" /bin/sh -ec '
+              case "$2" in
+                *-musl) apk add --no-cache bash build-base linux-headers pkgconf bison re2c openssl xz ;;
+                *-glibc)
+                  apt-get update
+                  apt-get install -y --no-install-recommends build-essential pkg-config bison re2c openssl xz-utils
+                  ;;
+              esac
+              exec bash scripts/package.sh "$1" "$2" "$3" "php-$1.tar.xz" dist
+            ' sh "$PHP_VERSION" "$SDK_TARGET" "$THREAD_SAFETY"
+      - name: Package macOS headers
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CC: clang
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+        run: |
+          brew install bison re2c pkgconf
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          export PHP_BUILD_ENVIRONMENT="macOS $(sw_vers -productVersion), SDK $(xcrun --show-sdk-version)"
+          scripts/package.sh "$PHP_VERSION" "$SDK_TARGET" "$THREAD_SAFETY" "php-$PHP_VERSION.tar.xz" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: php-${{ inputs.version }}-${{ matrix.platform.target }}-${{ matrix.thread_safety }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PHP_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: php-${{ inputs.version }}-*
+          merge-multiple: true
+      - name: Publish verified packages
+        shell: bash
+        run: |
+          tag="php-$PHP_VERSION"
+          cd dist
+          shopt -s nullglob dotglob
+          files=(*)
+          [[ ${#files[@]} -eq 12 ]]
+          packages=()
+          for target in linux-{x86_64,aarch64}-{glibc,musl} macos-{x86_64,aarch64}; do
+            for ts in nts zts; do
+              package="$tag-$target-$ts.tar.gz"
+              [[ -f "$package" && -s "$package" ]]
+              packages+=("$package")
+            done
+          done
+          sha256sum -- "${packages[@]}" > SHA256SUMS
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          state=$(jq -r --arg tag "$tag" '
+            [.[][] | select(.tag_name == $tag) | .draft] | first
+            | if . == null then "missing" elif . then "draft" else "published" end
+          ' <<< "$releases")
+          case "$state" in
+            published) exit 0 ;;
+            missing)
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+                --title "PHP $PHP_VERSION development packages" --draft \
+                --notes "Header packages for PHP $PHP_VERSION. Build metadata is included in each archive."
+              ;;
+          esac
+          gh release upload "$tag" "${packages[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
