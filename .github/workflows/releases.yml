@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: PHP version to retry. Leave blank to check all eligible releases.
+        description: Enter a PHP version (e.g. 8.2.0) to build its tag regardless of release date. Leave blank to use the scheduled release scan.
         type: string
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
           versions=$(scripts/discover.sh "$REQUESTED_VERSION")
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
           if [[ -n "$REQUESTED_VERSION" && "$versions" == '[]' ]]; then
-            echo "::notice::Version is already packaged or outside the release window."
+            echo "::notice::PHP $REQUESTED_VERSION is already packaged or its upstream tag does not exist."
           fi
 
   build:
